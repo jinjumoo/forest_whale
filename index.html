@@ -380,9 +380,9 @@ function attachFirestoreSync(uid) {
       const localUpdated = getLocalUpdated();
 
       // 오프라인에서 고친 내용이 서버보다 최신이면, 덮어쓰지 않고 내 기기 내용을 올림
-      // (단, 이 기기에서 아직 한 번도 확인되지 않은 "첫 동기화" 단계에서는
-      //  로컬 기본값(빈 상태)이 클라우드 실제 기록을 덮어쓰면 안 되므로 절대 적용하지 않음)
-      if (!isFirstSnapshot && localUpdated && localUpdated > serverUpdated) {
+      if (localUpdated && localUpdated > serverUpdated) {
+        // localUpdated는 이 기기에서 직접 고친 경우에만 기록되므로, 새로 설치한 기기(0)는 해당 없음
+        if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); render(); }
         setSyncStatus("오프라인 수정분 올리는 중...");
         pushToFirestore();
         return;
