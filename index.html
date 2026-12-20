@@ -328,11 +328,32 @@ const STORAGE_KEY = "forest-shelf-books";
 const LAST_UID_KEY = "forest-shelf-last-uid";
 // 기기에서 마지막으로 수정한 시각 (오프라인 수정분 보존용)
 const LOCAL_UPDATED_KEY = "forest-shelf-local-updated";
+// 서버 응답을 이 시간만큼 기다려도 없으면, 이 기기에 저장된 기록으로 먼저 연다 (비행기 등)
+const OFFLINE_OPEN_WAIT = 5000;
 let offlineMode = false;
 
 let currentUid = null;
 let unsubscribeSnapshot = null;
 let initialSyncDone = false;
+let offlineOpenTimer = null;
+// 오프라인으로 연 상태에서 연결이 돌아왔는데 책을 펼쳐 둔 경우, 닫을 때까지 미뤄 둔 서버 기록
+let pendingServerSnap = null;
+
+// 이 기기에 이 계정의 기록이 남아 있을 때만 오프라인으로 열 수 있음
+function canOpenOffline(uid) {
+  try {
+    return !!uid && localStorage.getItem(LAST_UID_KEY) === uid && localStorage.getItem(STORAGE_KEY) !== null;
+  } catch (e) { return false; }
+}
+
+// 서버 확인 없이 이 기기 기록으로 화면을 연다. 서버로 올리는 것은 막아 둔다(initialSyncDone=false 유지).
+function openOfflineMode() {
+  if (initialSyncDone || offlineMode) return;
+  offlineMode = true;
+  showAppAfterSync();
+  render();
+  setSyncStatus("오프라인 — 연결되면 자동 동기화돼요");
+}
 
 function setSyncStatus(text) {
   const el = document.getElementById("syncStatus");
@@ -353,9 +374,19 @@ function pushToFirestore() {
     if (offlineMode) setSyncStatus("오프라인 — 연결되면 자동 동기화돼요");
     return;
   }
+  if (!navigator.onLine) setSyncStatus("오프라인 — 연결되면 자동 동기화돼요");
+  else setSyncStatus("동기화 중...");
   db.collection("users").doc(currentUid).set({ books: books, trash: trash, updatedAt: Date.now() })
     .then(() => setSyncStatus("동기화됨 ✓"))
-    .catch(e => { console.error("push failed", e); setSyncStatus("동기화 실패 (오프라인?)"); });
+    .catch(e => {
+      console.error("push failed", e);
+      const msg = String((e && e.message) || "");
+      if (/exceeds the maximum|too large|maximum allowed size/i.test(msg)) {
+        setSyncStatus("동기화 실패 — 사진 용량이 너무 커요. 표지 사진을 줄이거나 지워주세요.");
+      } else {
+        setSyncStatus("동기화 실패 (오프라인?)");
+      }
+    });
 }
 
 function showAppAfterSync() {
@@ -369,44 +400,37 @@ function showAppAfterSync() {
 
 function attachFirestoreSync(uid) {
   const docRef = db.collection("users").doc(uid);
-  unsubscribeSnapshot = docRef.onSnapshot(snap => {
-    const isFirstSnapshot = !initialSyncDone;
-    // 첫 동기화가 끝나기 전까지는 어떤 쓰기도 일어나지 않았으니, 그 이후부터만
-    // "열려 있는 편집 중" 보호를 적용한다
-    if (!isFirstSnapshot && openId !== null) return; // don't disrupt an open edit
-    if (snap.exists) {
-      const data = snap.data() || {};
-      const serverUpdated = Number(data.updatedAt || 0);
-      const localUpdated = getLocalUpdated();
+  pendingServerSnap = null;
+  clearTimeout(offlineOpenTimer);
+  // 서버가 한동안 대답이 없으면(비행기·불안정한 와이파이) 이 기기 기록으로 먼저 연다
+  offlineOpenTimer = setTimeout(() => {
+    if (!initialSyncDone && currentUid === uid && canOpenOffline(uid)) openOfflineMode();
+  }, navigator.onLine === false ? 0 : OFFLINE_OPEN_WAIT);
 
-      // 오프라인에서 고친 내용이 서버보다 최신이면, 덮어쓰지 않고 내 기기 내용을 올림
-      if (localUpdated && localUpdated > serverUpdated) {
-        // localUpdated는 이 기기에서 직접 고친 경우에만 기록되므로, 새로 설치한 기기(0)는 해당 없음
-        if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); render(); }
-        setSyncStatus("오프라인 수정분 올리는 중...");
-        pushToFirestore();
+  unsubscribeSnapshot = docRef.onSnapshot({ includeMetadataChanges: true }, snap => {
+    const md = snap.metadata || {};
+    if (!initialSyncDone) {
+      // 기기 안에만 있는 임시 결과(fromCache)는 서버 기록이 아님. 특히 '문서 없음'을
+      // 신규 사용자로 착각해 올리면 클라우드 기록이 덮어써지므로, 서버 확인 전에는 절대 올리지 않는다.
+      if (md.fromCache) {
+        if (canOpenOffline(uid)) openOfflineMode();
         return;
       }
-
-      books = Array.isArray(data.books) ? data.books.map(normalizeBook) : books;
-      trash = Array.isArray(data.trash) ? data.trash.map(normalizeBookSafe) : trash;
-      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(books)); } catch (e) {}
-      try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) {}
-      try { localStorage.setItem(LOCAL_UPDATED_KEY, String(serverUpdated)); } catch (e) {}
-      if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); }
-      render();
-      setSyncStatus("동기화됨 ✓");
-    } else {
-      // 클라우드에 문서가 아예 없는 "진짜 신규 사용자"일 때만 비어 있는 상태를 올림
-      if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); }
-      pushToFirestore();
+      // 오프라인으로 열어 둔 채 책을 펼쳐 쓰는 중이면, 닫을 때까지 미뤘다가 반영
+      if (offlineMode && openId !== null) { pendingServerSnap = snap; return; }
+      handleServerSnapshot(snap, true);
+      return;
     }
+    // 첫 동기화 이후: 기기 임시 결과나 내가 방금 올린 것의 메아리는 건너뜀
+    if (md.fromCache || md.hasPendingWrites) return;
+    if (openId !== null) return; // don't disrupt an open edit
+    handleServerSnapshot(snap, false);
   }, err => {
     console.error("sync error", err);
     setSyncStatus("동기화 오류");
     // 첫 동기화가 확인되기 전에 오류가 나면, 기존 기록을 지킬 수 없으니
-    // 화면을 열지 않고 오류 화면을 보여준다
-    if (!initialSyncDone) {
+    // 화면을 열지 않고 오류 화면을 보여준다 (이미 오프라인으로 열려 있으면 그대로 둠)
+    if (!initialSyncDone && !offlineMode) {
       const loginScreen = document.getElementById("loginScreen");
       const syncingScreen = document.getElementById("syncingScreen");
       const syncErrorScreen = document.getElementById("syncErrorScreen");
@@ -419,13 +443,67 @@ function attachFirestoreSync(uid) {
   });
 }
 
+// 미뤄 둔 서버 기록이 있으면 책을 닫은 뒤 반영 (render 때마다 확인)
+function flushPendingServerSnap() {
+  if (!pendingServerSnap || openId !== null || initialSyncDone) return;
+  const snap = pendingServerSnap;
+  pendingServerSnap = null;
+  handleServerSnapshot(snap, true);
+}
+
+function handleServerSnapshot(snap, isFirstSnapshot) {
+  if (isFirstSnapshot) {
+    clearTimeout(offlineOpenTimer);
+    pendingServerSnap = null;
+    offlineMode = false;
+  }
+  if (snap.exists) {
+    const data = snap.data() || {};
+    const serverUpdated = Number(data.updatedAt || 0);
+    const localUpdated = getLocalUpdated();
+
+    // 오프라인에서 고친 내용이 서버보다 최신이면, 덮어쓰지 않고 내 기기 내용을 올림
+    if (localUpdated && localUpdated > serverUpdated) {
+      // localUpdated는 이 기기에서 직접 고친 경우에만 기록되므로, 새로 설치한 기기(0)는 해당 없음
+      if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); render(); }
+      setSyncStatus("오프라인 수정분 올리는 중...");
+      pushToFirestore();
+      return;
+    }
+
+    books = Array.isArray(data.books) ? data.books.map(normalizeBook) : books;
+    trash = Array.isArray(data.trash) ? data.trash.map(normalizeBookSafe) : trash;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(books)); } catch (e) {}
+    try { localStorage.setItem(TRASH_KEY, JSON.stringify(trash)); } catch (e) {}
+    try { localStorage.setItem(LOCAL_UPDATED_KEY, String(serverUpdated)); } catch (e) {}
+    if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); }
+    render();
+    setSyncStatus("동기화됨 ✓");
+  } else {
+    // 서버가 직접 "문서 없음"이라고 확인해 준 "진짜 신규 사용자"일 때만 이 기기 상태를 올림
+    if (isFirstSnapshot) { initialSyncDone = true; showAppAfterSync(); render(); }
+    pushToFirestore();
+  }
+}
+
 function detachFirestoreSync() {
   if (unsubscribeSnapshot) { unsubscribeSnapshot(); unsubscribeSnapshot = null; }
+  clearTimeout(offlineOpenTimer);
+  pendingServerSnap = null;
   initialSyncDone = false;
 }
 
+// 이 기기에서 로그인한 적이 있으면, 확인하는 동안 로그인 화면 대신 "불러오는 중"을 보여줌
+try {
+  if (localStorage.getItem(LAST_UID_KEY)) {
+    document.getElementById("loginScreen").style.display = "none";
+    document.getElementById("syncingScreen").style.display = "flex";
+  }
+} catch (e) {}
+
 if (firebaseReady) {
-  auth.getRedirectResult().catch(e => {
+  // 인터넷이 없을 때는 로그인 결과 확인을 건너뜀 (불필요한 오류 문구 방지)
+  if (navigator.onLine !== false) auth.getRedirectResult().catch(e => {
     console.error("redirect result error", e);
     const errEl = document.getElementById("authError");
     if (errEl) errEl.textContent = "로그인에 실패했어요. 다시 시도해주세요.";
@@ -446,6 +524,7 @@ if (firebaseReady) {
       appRoot.style.display = "none";
       if (syncingScreen) syncingScreen.style.display = "flex";
       setSyncStatus("동기화 중...");
+      detachFirestoreSync();
       attachFirestoreSync(user.uid);
     } else {
       currentUid = null;
@@ -472,12 +551,14 @@ if (firebaseReady) {
     let lastUid = null;
     try { lastUid = localStorage.getItem(LAST_UID_KEY); } catch (e) {}
 
-    if (lastUid) {
+    if (canOpenOffline(lastUid)) {
       offlineMode = true;
       currentUid = lastUid;
       document.getElementById("loginScreen").style.display = "none";
+      document.getElementById("syncingScreen").style.display = "none";
       document.getElementById("appRoot").style.display = "block";
-      setSyncStatus("오프라인 — 연결되면 자동 동기화돼요");
+      render();
+      setSyncStatus("오프라인 — 인터넷 연결 후 앱을 다시 열면 동기화돼요");
     } else {
       // 이 기기에서 한 번도 로그인한 적 없으면 기록을 지우고 로그인 화면 유지
       try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
@@ -488,6 +569,7 @@ if (firebaseReady) {
         openId = null;
         render();
       } catch (e) {}
+      document.getElementById("syncingScreen").style.display = "none";
       document.getElementById("loginScreen").style.display = "flex";
       document.getElementById("appRoot").style.display = "none";
       const errEl = document.getElementById("authError");
@@ -548,6 +630,7 @@ let undoTimer = null;
 let selectMode = false;
 let selectedIds = new Set();
 let searchOpen = false;
+let focusSearchOnRender = false;
 let searchQuery = "";
 
 function showSavedToast(book) {
@@ -698,12 +781,11 @@ function render() {
     renderBooks();
     renderTrashLink();
     renderTrashList();
-    const isStamp = currentTab === "전체" && viewMode === "스탬프";
-    document.getElementById("addBtn").style.display = isStamp ? "none" : "block";
-    document.getElementById("listActions").style.display = isStamp ? "none" : "flex";
+    updateAddButtonVisibility();
   } catch (e) {
     console.error("render failed", e);
   }
+  if (pendingServerSnap && openId === null) setTimeout(flushPendingServerSnap, 0);
 }
 
 let toggleSyncLock = false;
@@ -712,7 +794,8 @@ function updateAddButtonVisibility() {
   const isStamp = currentTab === "전체" && viewMode === "스탬프";
   const addBtn = document.getElementById("addBtn");
   const listActions = document.getElementById("listActions");
-  if (addBtn) addBtn.style.display = isStamp ? "none" : "block";
+  // 선택해서 삭제 중에는 "새 책 기록하기"를 숨김
+  if (addBtn) addBtn.style.display = (isStamp || selectMode) ? "none" : "block";
   if (listActions) listActions.style.display = isStamp ? "none" : "flex";
 }
 
@@ -807,7 +890,7 @@ function toggleSelect(id) {
 function renderSelectBar() {
   const toggleBtn = document.getElementById("selectToggle");
   toggleBtn.textContent = selectMode ? "선택 취소" : "선택해서 삭제";
-  document.getElementById("addBtn").style.display = selectMode ? "none" : "block";
+  updateAddButtonVisibility();
 
   let bar = document.getElementById("selectBar");
   if (bar) bar.remove();
@@ -903,6 +986,7 @@ document.getElementById("importFile").addEventListener("change", (e) => {
 document.getElementById("searchToggle").addEventListener("click", () => {
   searchOpen = !searchOpen;
   if (!searchOpen) searchQuery = "";
+  focusSearchOnRender = searchOpen;
   document.getElementById("searchToggle").textContent = searchOpen ? "검색 닫기" : "검색";
   renderSearchBar();
   renderBooks();
@@ -935,11 +1019,16 @@ function renderCounts() {
 function renderSearchBar() {
   const el = document.getElementById("searchBar");
   if (!searchOpen) { el.innerHTML = ""; return; }
+  // 이미 검색창이 떠 있으면 다시 그리지 않음 (책을 펼칠 때마다 키보드가 올라오던 문제)
+  if (document.getElementById("searchInput")) return;
   el.innerHTML =
     '<div class="search-bar"><input type="text" id="searchInput" placeholder="제목, 저자, 읽은 시기로 검색" value="' + escapeAttr(searchQuery) + '" /></div>';
   const input = document.getElementById("searchInput");
-  input.focus();
-  input.setSelectionRange(input.value.length, input.value.length);
+  if (focusSearchOnRender) {
+    focusSearchOnRender = false;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
   input.addEventListener("input", () => {
     searchQuery = input.value;
     renderBooks();
@@ -1249,6 +1338,33 @@ function bookCardHtml(book, index, total, globalNum) {
   '</div>';
 }
 
+// 표지 사진을 작게 줄여서 저장 (휴대폰 사진은 수 MB라 기기 저장 공간·클라우드 문서 한도(1MB)를 넘김)
+const COVER_MAX_SIDE = 320;
+function shrinkCoverImage(dataUrl) {
+  return new Promise(resolve => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = img.naturalWidth || img.width;
+        const h = img.naturalHeight || img.height;
+        if (!w || !h) { resolve(dataUrl); return; }
+        const scale = Math.min(1, COVER_MAX_SIDE / Math.max(w, h));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(h * scale));
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const out = canvas.toDataURL("image/jpeg", 0.8);
+        resolve(out && out.length < dataUrl.length ? out : dataUrl);
+      } catch (e) { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 function autoGrowTextarea(el) {
   el.style.height = "auto";
   el.style.height = el.scrollHeight + "px";
@@ -1334,15 +1450,18 @@ function attachBookEvents() {
       if (!file) return;
       const reader = new FileReader();
       reader.onload = () => {
-        const book = books.find(b => b.id === id);
-        if (book) {
-          book.cover = reader.result;
-          render();
-          const statusEl = document.getElementById("save-status-" + id);
-          if (statusEl) statusEl.textContent = "저장 안 된 변경사항 있음";
-        }
+        shrinkCoverImage(reader.result).then(dataUrl => {
+          const book = books.find(b => b.id === id);
+          if (book) {
+            book.cover = dataUrl;
+            render();
+            const statusEl = document.getElementById("save-status-" + id);
+            if (statusEl) statusEl.textContent = "저장 안 된 변경사항 있음";
+          }
+        });
       };
       reader.readAsDataURL(file);
+      input.value = "";
     });
   });
 
@@ -1482,13 +1601,14 @@ document.getElementById("logoutBtn").addEventListener("click", () => {
   }
 });
 
+// 오프라인용 서비스 워커 등록: 화면 파일을 기기에 저장해 인터넷 없이도 열리게 함.
+// 온라인일 때는 항상 최신 화면을 먼저 받아오므로 옛 화면이 계속 뜨지 않음.
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.getRegistrations().then(regs => {
-    regs.forEach(reg => reg.unregister());
-  }).catch(() => {});
-}
-if (window.caches && caches.keys) {
-  caches.keys().then(keys => keys.forEach(k => caches.delete(k))).catch(() => {});
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").then(reg => {
+      try { reg.update(); } catch (e) {}
+    }).catch(err => console.warn("service worker register failed", err));
+  });
 }
 </script>
 </body>
