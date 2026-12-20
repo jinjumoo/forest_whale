@@ -300,7 +300,7 @@
     <button class="backup-link" id="importBtn">백업 파일 불러오기</button>
     <input type="file" id="importFile" accept="application/json" style="display:none" />
   </div>
-  <div class="footer-signature">made by J., 2026. 8. 30.<br><span id="appVersion">v2026.12.20-2</span></div>
+  <div class="footer-signature">made by J., 2026. 8. 30.<br><span id="appVersion">v2026.12.20-3</span></div>
   <div class="sync-status" id="syncInfo"></div>
   <div class="sync-status" id="syncStatus"></div>
   <button class="logout-link" id="logoutBtn">로그아웃</button>
@@ -341,6 +341,7 @@ let offlineOpenTimer = null;
 let pendingServerSnap = null;
 // 이 기기가 마지막으로 클라우드와 맞춘 시각 (기기끼리 비교용 표시)
 const LAST_SYNC_KEY = "forest-shelf-last-sync";
+let offlineReady = false;
 
 // 이 기기에 이 계정의 기록이 남아 있을 때만 오프라인으로 열 수 있음
 function canOpenOffline(uid) {
@@ -381,6 +382,7 @@ function renderSyncInfo() {
       text += " · 마지막 동기화 " + (d.getMonth() + 1) + "월 " + d.getDate() + "일 " +
         d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
     }
+    text += offlineReady ? " · 오프라인 준비 ✓" : " · 오프라인 준비 중";
   } catch (e) {}
   el.textContent = text;
 }
@@ -418,6 +420,8 @@ function showAppAfterSync() {
   const syncingScreen = document.getElementById("syncingScreen");
   const syncErrorScreen = document.getElementById("syncErrorScreen");
   const appRoot = document.getElementById("appRoot");
+  const loginScreen = document.getElementById("loginScreen");
+  if (loginScreen) loginScreen.style.display = "none";
   if (syncingScreen) syncingScreen.style.display = "none";
   if (syncErrorScreen) syncErrorScreen.style.display = "none";
   if (appRoot) appRoot.style.display = "block";
@@ -551,6 +555,23 @@ try {
   }
 } catch (e) {}
 
+// iPhone에서는 인터넷이 없으면 로그인 확인 자체가 15~30초 넘게 걸릴 수 있음.
+// 이 기기에 같은 계정 기록이 있으면 로그인 확인을 기다리지 않고 기기 기록으로 먼저 연다.
+// (서버로 올리는 것은 서버 기록을 확인한 뒤에만 함 — initialSyncDone 안전장치 그대로)
+let authAnswered = false;
+let authWaitTimer = null;
+if (firebaseReady) {
+  let startUid = null;
+  try { startUid = localStorage.getItem(LAST_UID_KEY); } catch (e) {}
+  if (canOpenOffline(startUid)) {
+    authWaitTimer = setTimeout(() => {
+      if (authAnswered || initialSyncDone || offlineMode) return;
+      currentUid = startUid;
+      openOfflineMode();
+    }, navigator.onLine === false ? 0 : OFFLINE_OPEN_WAIT);
+  }
+}
+
 if (firebaseReady) {
   // 인터넷이 없을 때는 로그인 결과 확인을 건너뜀 (불필요한 오류 문구 방지)
   if (navigator.onLine !== false) auth.getRedirectResult().catch(e => {
@@ -563,7 +584,27 @@ if (firebaseReady) {
     const appRoot = document.getElementById("appRoot");
     const syncingScreen = document.getElementById("syncingScreen");
     const syncErrorScreen = document.getElementById("syncErrorScreen");
+    authAnswered = true;
+    clearTimeout(authWaitTimer);
+    if (user && offlineMode && !initialSyncDone && user.uid === currentUid) {
+      // 로그인 확인 전에 이미 기기 기록으로 열어 둔 상태: 화면은 그대로 두고 동기화만 연결
+      detachFirestoreSync();
+      attachFirestoreSync(user.uid);
+      return;
+    }
     if (user) {
+      // 다른 계정으로 들어온 경우: 이전 계정의 기기 기록을 보여주거나 올리지 않도록 비움
+      let prevUid = null;
+      try { prevUid = localStorage.getItem(LAST_UID_KEY); } catch (e) {}
+      if (prevUid && prevUid !== user.uid) {
+        try { localStorage.removeItem(STORAGE_KEY); } catch (e) {}
+        try { localStorage.removeItem(TRASH_KEY); } catch (e) {}
+        try { localStorage.removeItem(LOCAL_UPDATED_KEY); } catch (e) {}
+        try { localStorage.removeItem(LAST_SYNC_KEY); } catch (e) {}
+        books = [];
+        trash = [];
+        openId = null;
+      }
       currentUid = user.uid;
       offlineMode = false;
       try { localStorage.setItem(LAST_UID_KEY, user.uid); } catch (e) {}
@@ -1655,11 +1696,21 @@ document.getElementById("logoutBtn").addEventListener("click", () => {
 // 오프라인용 서비스 워커 등록: 화면 파일을 기기에 저장해 인터넷 없이도 열리게 함.
 // 온라인일 때는 항상 최신 화면을 먼저 받아오므로 옛 화면이 계속 뜨지 않음.
 if ("serviceWorker" in navigator) {
-  window.addEventListener("load", () => {
-    navigator.serviceWorker.register("sw.js").then(reg => {
-      try { reg.update(); } catch (e) {}
-    }).catch(err => console.warn("service worker register failed", err));
-  });
+  navigator.serviceWorker.register("sw.js").then(reg => {
+    try { reg.update(); } catch (e) {}
+  }).catch(err => console.warn("service worker register failed", err));
+  checkOfflineReady();
+  navigator.serviceWorker.addEventListener("controllerchange", checkOfflineReady);
+}
+
+// 화면 맨 아래 "오프라인 준비 ✓": 이 기기에 앱 화면이 저장되어 인터넷 없이 열 수 있는 상태
+function checkOfflineReady() {
+  if (!("serviceWorker" in navigator) || !window.caches) return;
+  navigator.serviceWorker.ready
+    .then(() => new Promise(r => setTimeout(r, 1500)))
+    .then(() => caches.match("index.html"))
+    .then(hit => { offlineReady = !!hit; renderSyncInfo(); })
+    .catch(() => {});
 }
 </script>
 </body>
